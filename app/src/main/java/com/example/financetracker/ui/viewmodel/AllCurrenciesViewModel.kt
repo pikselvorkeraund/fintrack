@@ -46,6 +46,8 @@ data class AllCurrenciesUiState(
  * каждая валюта, по которой есть ненулевые записи, со своим суммарным
  * доходом/расходом/балансом за всё время и, при заданном кросс-курсе,
  * пересчёт в основную валюту (выбранную в дашборде).
+ * Issue #8: основная валюта участвует в totalBase с коэффициентом 1.0
+ * (её баланс включается в итог без пересчёта).
  */
 @HiltViewModel
 class AllCurrenciesViewModel @Inject constructor(
@@ -91,7 +93,10 @@ class AllCurrenciesViewModel @Inject constructor(
 
                 val stats = rows.map { r ->
                     val cur = Currency.fromCode(r.currencyCode)
-                    val rate = if (base != null && cur != base) rates[cur.code] else null
+                    // issue #8: основная валюта — rate 1.0, без пересчёта
+                    val rate = if (base == null) null
+                        else if (cur == base) 1.0
+                        else rates[cur.code]
                     CurrencyStat(
                         currency = cur,
                         income = r.income,
@@ -103,12 +108,14 @@ class AllCurrenciesViewModel @Inject constructor(
                     )
                 }
 
-                // Итог в основной валюте: только валюты с заданным курсом
-                val convertible = stats.filter { it.baseRate != null && it.currency != base }
-                val totalBase = if (base != null && convertible.isNotEmpty())
-                    convertible.sumOf { it.baseBalance!! }
-                else null
-                val missingCodes = stats.filter { it.baseRate == null && it.currency != base }
+                // Итог в основной валюте: все валюты с заданным/единичным курсом (issue #8)
+                val totalBase = if (base != null) {
+                    stats.filter { it.baseRate != null }
+                        .sumOf { it.baseBalance!! }
+                } else null
+                // Без курса: только чужие валюты (основная — rate 1.0, issue #8)
+                val missingCodes = stats
+                    .filter { it.baseRate == null && it.currency != base }
                     .map { it.currency.code }
 
                 _ui.update { prev ->
