@@ -104,7 +104,7 @@ Three independent version spaces:
    `-periods`, …) are **not** part of `versionName` anymore — they were
    internal dev-milestone tags that leaked into the UI; keep them in commit
    messages / release notes instead.
-2. **DB schema version** — `AppDatabase.VERSION` (currently 5). Any entity
+2. **DB schema version** — `AppDatabase.VERSION` (currently 7). Any entity
    change requires: bump `VERSION` → write `MIGRATION_(N-1)_N` → register it
    in `DbHolder.build()` → bump `versionCode`. Without an explicit migration
    `fallbackToDestructiveMigration()` **deletes data**.

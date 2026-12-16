@@ -18,7 +18,7 @@ FinTrack — офлайн-приложение для учёта личных ф
   графического узора через PBKDF2. Без правильного узора файл БД физически
   не расшифровать.
 - **Авто-вайп**: после 3 неверных узоров удаляются узор, соль и файл БД.
-- **Мультивалютность**: RUB (по умолчанию), USD, CNY, THB, PHP.
+- **Мультивалютность**: 11 валют — RUB (по умолчанию), USD, CNY, THB, PHP, EUR, TRY, EGP, AED, VND, BYN.
 - **UI**: Jetpack Compose, Material 3, тёмная/светлая тема, RU/EN локализация.
 - **Производительность**: keyset-пагинация по 20 записей, инкрементальная
   статистика в отдельной таблице (без полного скана транзакций).
@@ -79,20 +79,22 @@ MainActivity.kt           — @AndroidEntryPoint; единственная Activ
 
 data/
   local/
-    AppDatabase.kt        — @Database v6, DAO-и, MIGRATION_1_2 + … + MIGRATION_5_6
-    DbHolder.kt           — ленивое открытие зашифрованной БД (см. §5)
-    TransactionDao.kt     — CRUD + keyset-пагинация (по счёту+валюте; за период с фильтрами) + update + all()/forAccount() для экспорта
-    StatDao.kt            — инкрементальные суммы (счёт + период + валюта + категория)
+    AppDatabase.kt        — @Database v7, DAO-и, MIGRATION_1_2 + … + MIGRATION_6_7
+    DbHolder.kt           — ленивое открытие зашифрованной БД (см. §5), включая crossRateDao()
+    TransactionDao.kt     — CRUD + keyset-пагинация (по счёту+валюте; за период с фильтрами) + update + all()/forAccount() для экспорта + totalsByCurrency()
+    StatDao.kt            — инкрементальные суммы (счёт + период + валюта + категория) + rangeAggregates() + totalsByCurrency()
     AccountDao.kt         — CRUD справочника счетов (+ deleteAll для импорта-замены)
     CategoryDao.kt        — CRUD справочника категорий (listAll/byName/insert)
+    CrossRateDao.kt       — направленные кросс-курсы валют (upsert, getRate, ratesFor)
   model/
     Currency.kt           — enum валют (code/symbol/displayName)
     AccountEntity.kt      — таблица `accounts` (id, name, color) + палитра из 12 цветов
     CategoryEntity.kt     — таблица `categories` (id, name, isIncome) + палитра цветов для графиков
     TransactionEntity.kt  — таблица `transactions` (с accountId + categoryId + индексы)
     StatEntity.kt         — PeriodType (с ключами и shift) + таблица `stats` (см. §7)
+    CrossRateEntity.kt    — таблица `cross_rates` (составной PK fromCode+toCode, rate)
   repository/
-    TransactionRepository.kt — бизнес-логика + add/remove/replace + CRUD счетов (см. §6)
+    TransactionRepository.kt — бизнес-логика + add/remove/replace + CRUD счетов/категорий + periodAggregatesInRange + totalsByCurrency + кросс-курсы (см. §6)
     BackupRepository.kt      — экспорт/импорт всей БД в шифрованный контейнер (см. §12)
     CsvExportRepository.kt   — экспорт истории счёта в Excel-CSV (см. §13)
   security/
@@ -106,20 +108,22 @@ di/
 ui/
   components/PatternLock.kt   — Canvas-виджет 3×3 узора (неактивные точки — полые кольца onSurfaceVariant)
   locale/AppLocale.kt         — Strings, StringsEn/Ru, LocalStrings, cat(), periodTitle()
-  navigation/AppNavGraph.kt   — NavHost: lock → main → settings / accounts / stats
+  navigation/AppNavGraph.kt   — NavHost: lock → main → settings / accounts / stats / allCurrencies
   screens/
     LockScreen.kt             — экран узора
     DashboardScreen.kt        — главный экран + AddDlg (см. §8)
     AccountsScreen.kt         — CRUD-справочник счетов
+    AllCurrenciesScreen.kt    — сводная статистика по всем валютам счёта + пересчёт в базовую валюту + диалог курса
     SettingsScreen.kt         — выбор языка + экспорт/импорт + CSV + «О приложении» (см. §12–14)
-    StatsScreen.kt            — экран «Периоды»: вкладки Статистика/Операции (см. §8.2)
+    StatsScreen.kt            — экран «Периоды»: сводный блок + графики + список операций (см. §8.2)
   theme/Theme.kt              — Material3 dark/light палитра
   viewmodel/
     LockViewModel.kt          — старт-ап/вход/вайп
     FinanceViewModel.kt       — состояние дашборда + справочник категорий (см. §8)
     AccountsViewModel.kt      — CRUD счетов, переключение текущего
+    AllCurrenciesViewModel.kt — сводка по всем валютам, baseCurrency, baseRate, totalBase, setRate (см. §8.3)
     SettingsViewModel.kt      — обёртка языка + запуск бэкапа/CSV (busy/message)
-    StatsViewModel.kt         — состояние экрана «Периоды»: графики + список операций (см. §8.2)
+    StatsViewModel.kt         — состояние экрана «Периоды»: сводный блок + графики + список операций (см. §8.2–8.3)
 ```
 
 ---
@@ -142,7 +146,9 @@ ui/
    - `main` (Dashboard) → тап по карточке статистики (День/Неделя/Месяц/Год) →
      `stats/{currency}/{periodType}` (валюта дашборда и выбранный тип периода
      передаются аргументами и читаются StatsViewModel через SavedStateHandle —
-     каждая карточка открывает свой период, не всегда День) → `popBackStack()`.
+     каждая карточка открывает свой период, не всегда День) → `popBackStack()`;
+   - `main` (Dashboard) → кнопка-пилюля «Валюты» в карточке баланса →
+     `allCurrencies` (`AllCurrenciesScreen`) → `popBackStack()`.
 
 Экраны получают ViewModel через `hiltViewModel()`.
 
@@ -169,7 +175,7 @@ ui/
   исключение → возвращает `false`, файл не трогается.
 - `recreateWith()` — аварийное удаление файла и создание заново (используется,
   если БД не открывается правильным ключом, напр. наследие старой схемы).
-- `db()`/`dao()`/`statDao()` бросают `IllegalStateException`, если БД закрыта.
+- `db()`/`dao()`/`statDao()`/`crossRateDao()` бросают `IllegalStateException`, если БД закрыта.
 
 ### LockViewModel
 [`ui/viewmodel/LockViewModel.kt`](app/src/main/java/com/example/financetracker/ui/viewmodel/LockViewModel.kt)
@@ -189,7 +195,7 @@ ui/
   видит только локализованный `dbError`.
 
 **Правило:** никогда не создавайте `AppDatabase` напрямую и не обходите
-`DbHolder`. Инжектите `DbHolder` и берите DAO через `db.dao()`/`db.statDao()`.
+`DbHolder`. Инжектите `DbHolder` и берите DAO через `db.dao()`/`db.statDao()`/`db.crossRateDao()`.
 
 ---
 
@@ -225,9 +231,17 @@ PK = составной `(accountId, periodType, periodKey, currencyCode, catego
 по PK и используется для границ истории MIN/MAX); `categoryId > 0` —
 вклад категории (разбивка для бар-чартов экрана статистики).
 
+`cross_rates` ([`CrossRateEntity`](app/src/main/java/com/example/financetracker/data/model/CrossRateEntity.kt), v7):
+PK = составной `(fromCode, toCode)`, поле `rate` (REAL, NOT NULL).
+Направленный кросс-курс: `1` единица `fromCode` = `rate` единиц `toCode`.
+Курсы несимметричны (`A→B` и `B→A` хранятся независимо); таблица глобальная
+для всех счетов (не привязана к `accountId`), заполняется пользователем вручную.
+DAO — [`CrossRateDao`](app/src/main/java/com/example/financetracker/data/local/CrossRateDao.kt)
+(`upsert`, `getRate`, `ratesFor`).
+
 ### Миграции
 [`AppDatabase`](app/src/main/java/com/example/financetracker/data/local/AppDatabase.kt)
-имеет `version = AppDatabase.VERSION` (константа = 6, она же пишется
+имеет `version = AppDatabase.VERSION` (константа = 7, она же пишется
 в заголовок резервных копий):
 - `MIGRATION_1_2` — создаёт `stats` (без `accountId`) и заполняет её
   агрегацией из `transactions` по всем периодам.
@@ -270,8 +284,13 @@ PK = составной `(accountId, periodType, periodKey, currencyCode, catego
   меняются; имена индексов совпадают с генерируемыми Room по `@Entity` v6
   (иначе валидация схемы после миграции не совпадёт).
 
+- `MIGRATION_6_7` ( [`AppDatabase.MIGRATION_6_7`](app/src/main/java/com/example/financetracker/data/local/AppDatabase.kt:379) ) — создаёт
+  таблицу `cross_rates` (`fromCode TEXT NOT NULL`, `toCode TEXT NOT NULL`,
+  `rate REAL NOT NULL`, `PRIMARY KEY(fromCode, toCode)`) для направленных
+  кросс-курсов валют. Данные не заполняются — курсы задаются пользователем.
+
 `DbHolder.build()` регистрирует все миграции:
-`addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6)`
+`addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6, MIGRATION_6_7)`
 плюс `fallbackToDestructiveMigration()` как страховку.
 
 **Правило добавления новой версии схемы:**
@@ -318,7 +337,14 @@ PK = составной `(accountId, periodType, periodKey, currencyCode, catego
   границы истории по агрегирующим строкам (MIN/MAX periodKey; формат ключей
   гарантирует, что лексикографический порядок совпадает с хронологическим),
   `periodByCategory` — разбивка сумм по категориям за конкретный период
-  (`List<CategorySum>`).
+  (`List<CategorySum>`), `periodAggregatesInRange(acc, cur, pt, fromKey, toKey)` —
+  агрегирующие строки (`categoryId = 0`) по диапазону `periodKey` без скана
+  `transactions` (для сводного блока в «Статистике»).
+- **Сводка по всем валютам и кросс-курсы**: `totalsByCurrency(acc)` — суммарные
+  доход/расход по каждой валюте активного счёта из строки `TOTAL`
+  (`categoryId = 0`); `getCrossRate(fromCode, toCode)`, `crossRatesFor(toCode)`
+  (карта `fromCode → rate`), `setCrossRate(fromCode, toCode, rate)` (upsert,
+  `REPLACE`).
 
 ---
 
@@ -341,8 +367,12 @@ PK = составной `(accountId, periodType, periodKey, currencyCode, catego
 в ДВЕ строки: агрегирующую (`categoryId = 0`, читается дашбордом точечно)
 и строку категории (для разбивки). Итог по валюте за всё время = строка
 `TOTAL`. Суммы за день/неделю/месяц/год на дашборде = точечные запросы по
-текущим ключам из агрегирующих строк. Никаких `SUM()` по всей таблице
-`transactions`.
+текущим ключам из агрегирующих строк. Для сводного блока на вкладке
+«Статистика» и экрана «Все валюты» используются [`StatDao.rangeAggregates`](app/src/main/java/com/example/financetracker/data/local/StatDao.kt:78)
+(диапазонный запрос агрегирующих строк `categoryId = 0` по `periodKey`) и
+[`StatDao.totalsByCurrency`](app/src/main/java/com/example/financetracker/data/local/StatDao.kt:101)
+(агрегирующие `TOTAL`-строки по валютам активного счёта). Никаких `SUM()`
+по всей таблице `transactions`.
 
 ---
 
@@ -516,16 +546,25 @@ clip+clickable поверх Card.
    «Статистика» только при выходе на дашборд (VM уничтожается).
 5. Область контента `weight(1f)` (никакого `verticalScroll` вокруг
    `LazyColumn` — иначе ленивость теряется):
-   - **«Статистика»**: прокручиваемая `verticalScroll`-колонка с двумя
-     `BarChartCard` (Расходы сверху — красный, Доходы снизу — зелёный):
-     строка заголовка + «Всего» за период (реальные итоги из агрегирующей
-     строки `stats`, не искажённые топ-N), ниже — столбики: строка 1 —
-     название категории слева + сумма справа (`SpaceBetween`), строка 2 —
-     бар на всю ширину (полоска шириной `value/max`, скругление, фон track
-     `colorScheme.surface`), не больше `TOP_N = 7` категорий с наибольшим
-     значением, отсортированы по убыванию; подпись = категория (`s.cat(name)`),
-     цвет = `CategoryEntity.colorFor(id)`. Пустой период → `s.noStatsData`.
-     Рисование чистым Compose, без сторонних библиотек (офлайн-политика).
+   - **«Статистика»**: прокручиваемая `verticalScroll`-колонка; сверху над
+     бар-чартами — **сводный блок расходов/доходов по под-периодам**
+     (`StatsState.summaryItems: List<SummaryItem>`, issue #4, строится в
+     `StatsViewModel.loadSummary()`): День → 1 строка, Неделя → 7 дней недели
+     (точечные агрегирующие `DAY`-строки), Месяц → календарные 7-дневные блоки
+     `1–7`, `8–14`, `15–21`, `22–28`, `29..lastDay` (последний день берётся
+     через `first.withDayOfMonth(first.lengthOfMonth())`, суммы читаются
+     диапазонным запросом `periodAggregatesInRange(DAY)`), Год → 12 месяцев
+     (точечные агрегирующие `MONTH`-строки); подписи локализуются по текущему
+     языку. Ниже — два `BarChartCard` (Расходы сверху — красный, Доходы снизу
+     — зелёный): строка заголовка + «Всего» за период (реальные итоги из
+     агрегирующей строки `stats`, не искажённые топ-N), ниже — столбики:
+     строка 1 — название категории слева + сумма справа (`SpaceBetween`),
+     строка 2 — бар на всю ширину (полоска шириной `value/max`, скругление,
+     фон track `colorScheme.surface`), не больше `TOP_N = 7` категорий с
+     наибольшим значением, отсортированы по убыванию; подпись = категория
+     (`s.cat(name)`), цвет = `CategoryEntity.colorFor(id)`. Пустой период →
+     `s.noStatsData`. Рисование чистым Compose, без сторонних библиотек
+     (офлайн-политика).
    - **«Операции»**: над списком — **тонкая строка фильтров** (`Row`):
      слева `TextButton` + стрелка `Icons.Default.ArrowDropDown` (как
      выбор валюты на дашборде) открывает `DropdownMenu` типа операции:
@@ -550,10 +589,11 @@ clip+clickable поверх Card.
 ### 8.3 Прочие ViewModel
 [`StatsViewModel`](app/src/main/java/com/example/financetracker/ui/viewmodel/StatsViewModel.kt:78)
 — `state: StateFlow<StatsState>` (type, key, minKey, maxKey, currency,
-expenseBars, incomeBars, totalExpense, totalIncome, loading, empty,
+expenseBars, incomeBars, summaryItems, totalExpense, totalIncome, loading, empty,
 tab, catNames, cats, opsType/opsCat (фильтры «Операций», `-1` = все),
 ops, opsLoaded/opsLoading/opsLoadingMore/opsHasMore,
-opsCursorTs/opsCursorId). `setOpsType`/`setOpsCat` — сброс окна и
+opsCursorTs/opsCursorId). `loadBars()` одновременно заполняет `summaryItems`
+через `loadSummary()`; `setOpsType`/`setOpsCat` — сброс окна и
 `loadOps(reset = true)` (смена типа также сбрасывает фильтр категории на
 «Все категории»); `edit(old, ...)` — `repo.replace` + `loadOps(reset = true)`
 + `loadBars()`; `addCategory` — обновление `cats`/`catNames` (для фильтра и
@@ -567,6 +607,24 @@ opsCursorTs/opsCursorId). `setOpsType`/`setOpsCat` — сброс окна и
 `startDateOf`/`shift` в системной зоне); курсор keyset — последняя
 загруженная пара (timestamp, id). Все обращения к БД в `try/catch`
 с безопасным пустым состоянием.
+
+[`AllCurrenciesViewModel`](app/src/main/java/com/example/financetracker/ui/viewmodel/AllCurrenciesViewModel.kt:53)
+и [`AllCurrenciesScreen`](app/src/main/java/com/example/financetracker/ui/screens/AllCurrenciesScreen.kt:82)
+(маршрут `allCurrencies`, открывается кнопкой-пилюлей «Валюты» в карточке
+баланса на дашборде):
+- `ui: StateFlow<AllCurrenciesUiState>` (`currencies: List<CurrencyStat>`,
+  `baseCurrency`, `totalBase`, `missingCodes`, `loading`).
+- `setBaseCurrency(c)` вызывается из `AllCurrenciesScreen` через
+  `LaunchedEffect(financeVm.currency)`; `reload()` читает
+  `repo.totalsByCurrency(acc)` и `repo.crossRatesFor(base.code)`.
+- **Issue #8**: для основной валюты назначается `baseRate = 1.0` (её баланс
+  включается в `totalBase` без пересчёта), при этом `missingCodes` содержит
+  только чужие валюты с `baseRate == null` (основная исключена).
+- `setRate(from, to, rate)` сохраняет направленный кросс-курс через
+  `repo.setCrossRate` и перечитывает сводку. На карточке валюты пересчёт в
+  скобках и кнопка редактирования курса (`RateDialog`) показываются только
+  для не-основных валют; итоговая карточка `TotalCard` показывает суммарный
+  `totalBase` и пометку о валютах без курса.
 
 ### AccountsScreen
 [`ui/screens/AccountsScreen.kt`](app/src/main/java/com/example/financetracker/ui/screens/AccountsScreen.kt)
@@ -677,7 +735,10 @@ UI-вход — раздел «Данные» в [`SettingsScreen`](app/src/main
 JSON: `format`, `dbVersion` (схема на момент дампа), `createdAt`, массивы
 `accounts`, `categories`, `transactions` (поля — 1:1 с сущностями, id сохраняются).
 `stats` в файл **не пишется** — пересобирается при импорте (см. ниже), что
-гарантирует консистентность сумм по [`AGENTS.md`](AGENTS.md).
+гарантирует консистентность сумм по [`AGENTS.md`](AGENTS.md). Таблица
+`cross_rates` (направленные кросс-курсы, v7) в текущей реализации также
+**не включается** в контейнер `.fintx` при экспорте и не восстанавливается
+при импорте.
 
 ### Криптография
 - Ключ = `PBKDF2WithHmacSHA256(пароль юзера, salt, 310 000 итераций, 256 бит)` —
